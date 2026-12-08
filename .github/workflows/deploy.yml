@@ -1,0 +1,137 @@
+name: Build and deploy
+
+# Build the image on GitHub, push it to ghcr.io and tell Dokploy
+# (dokploy.velkomb.com, project hitkey, server HITKEY-DO) to run it.
+#
+# Settings (repo > Settings > Secrets and variables > Actions):
+#   secret   DOKPLOY_API_KEY   Dokploy API key for CI (github-ci-hitkey)
+#   variable DOKPLOY_APP_ID    applicationId of the prod app in Dokploy
+#   variable DEPLOY_ENABLED    "true" to deploy; without it the image is only built and pushed
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Rollback - sha of a commit whose image already exists, the build is skipped
+        required: false
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/hitkey-io/hitkey-docs
+  DOKPLOY_URL: https://dokploy.velkomb.com
+  HEALTH_URL: https://docs.hitkey.io/
+
+jobs:
+  build:
+    if: ${{ !inputs.sha }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.prod
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # The image HEALTHCHECK decides whether Swarm sends it traffic
+      - name: Check that the container becomes healthy
+        run: |
+          docker run -d --name smoke "$IMAGE:$GITHUB_SHA"
+          for _ in $(seq 1 45); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' smoke)
+            echo "health: $status"
+            [ "$status" = "healthy" ] && exit 0
+            [ "$status" = "unhealthy" ] && break
+            sleep 2
+          done
+          docker logs smoke
+          exit 1
+
+      - name: Push image
+        if: github.event_name != 'pull_request'
+        run: |
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:master"
+          docker push "$IMAGE:master"
+
+  deploy:
+    needs: build
+    if: >-
+      ${{ always() && github.event_name != 'pull_request'
+      && github.ref == 'refs/heads/master' && vars.DEPLOY_ENABLED == 'true'
+      && (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.sha != '')) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to Dokploy
+        env:
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+          DOKPLOY_APP_ID: ${{ vars.DOKPLOY_APP_ID }}
+          SHA: ${{ inputs.sha || github.sha }}
+          TITLE: ${{ github.event.head_commit.message || format('Rollback to {0}', inputs.sha) }}
+        run: |
+          set -euo pipefail
+          post() {
+            curl -sS --fail-with-body -X POST "$DOKPLOY_URL/api/$1" \
+              -H "x-api-key: $DOKPLOY_API_KEY" -H 'Content-Type: application/json' -d "$2" >/dev/null
+          }
+          # Dokploy API keys can be rate limited: poll every 15s and treat a failed poll as no news
+          latest() {
+            curl -sS --fail --max-time 20 \
+              "$DOKPLOY_URL/api/deployment.all?applicationId=$DOKPLOY_APP_ID" \
+              -H "x-api-key: $DOKPLOY_API_KEY" | jq -r '.[0] | "\(.deploymentId) \(.status)"'
+          }
+
+          before=$(latest) || before=none
+          before=${before%% *}
+          post application.update "$(jq -n --arg id "$DOKPLOY_APP_ID" --arg image "$IMAGE:$SHA" \
+            '{applicationId: $id, dockerImage: $image}')"
+          post application.deploy "$(jq -n --arg id "$DOKPLOY_APP_ID" --arg title "${TITLE%%$'\n'*}" \
+            '{applicationId: $id, title: $title}')"
+
+          status=unknown
+          for _ in $(seq 1 60); do
+            sleep 15
+            line=$(latest) || { echo "poll failed, retrying"; continue; }
+            id=${line%% *}; status=${line#* }
+            [ "$id" = "$before" ] && continue
+            echo "deployment $id: $status"
+            [ "$status" = "done" ] && break
+            case "$status" in error|cancelled) exit 1 ;; esac
+          done
+          [ "$status" = "done" ] || { echo "Deployment did not finish in 15 minutes"; exit 1; }
+
+          # Dokploy reports done before Swarm swaps containers; require the public check to pass
+          for _ in $(seq 1 36); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$HEALTH_URL" || true)
+            [ "$code" = "200" ] && { echo "health: 200"; exit 0; }
+            sleep 5
+          done
+          echo "$HEALTH_URL did not answer 200 after the rollout"
+          exit 1
